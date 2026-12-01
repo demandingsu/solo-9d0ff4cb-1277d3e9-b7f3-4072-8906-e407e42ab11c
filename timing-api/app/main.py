@@ -7,12 +7,13 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import asynccontextmanager
+from typing import Annotated
 
-from fastapi import Depends, FastAPI, HTTPException, Query, status
+from fastapi import Body, Depends, FastAPI, HTTPException, Query, status
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from . import db, schemas, services
+from . import db, replay, schemas, services
 from .db import Punch, RaceConfig, Station, StationOffset
 
 @asynccontextmanager
@@ -23,12 +24,17 @@ async def lifespan(_app: FastAPI):
 
 app = FastAPI(
     title="步行赛计时 API",
-    version="1.0.0",
+    version="1.1.0",
     lifespan=lifespan,
     description=(
         "各站按选手号 + 本机毫秒时刻报打卡（可乱序补传、同站多刷）；"
         "校正时刻 = 本机时刻 + 本站时差。按站序贪心取最早严格递增打卡链，"
-        "返回最早完赛用时。时差更正可定时生效，生效前后按各自时差重判。"
+        "返回最早完赛用时。时差更正可定时生效，生效前后按各自时差重判。\n\n"
+        "新增 **冲线回看定位** `POST /replay/locate`：以完赛判定选中的终点卡"
+        "校正时刻为冲线基准，结合请求提交的录像文件（编号/主钟起点/时长），"
+        "在整窗连续覆盖、冲线前后各 500ms 由同一文件覆盖、同一时刻只播一次的"
+        "约束下，返回片段数最少的播放单；未完赛、录像缺口或关键画面必须换片时"
+        "返回对应原因且不发播放单。"
     ),
 )
 
@@ -334,6 +340,198 @@ def get_raw_punches(
         )
     records.sort(key=lambda r: (r.seq, r.corrected_ms, r.punch_id))
     return schemas.RawPunchesResponse(bib=bib, as_of_ms=at, punches=records)
+
+
+# ---------------------------------------------------------------------------
+# 冲线回看定位
+# ---------------------------------------------------------------------------
+
+ReplayLocateBody = Annotated[
+    schemas.ReplayLocateRequest,
+    Body(
+        examples={
+            "overlap-min-playlist": {
+                "summary": "两台录像有重叠：冲线 T=GUN+5000，前看 2s 后看 3s",
+                "value": {
+                    "bib": "BIB-REV",
+                    "before_ms": 2000,
+                    "after_ms": 3000,
+                    "recordings": [
+                        {"file_id": "CAM-A", "start_ms": 1700000000000, "duration_ms": 6200},
+                        {"file_id": "CAM-B", "start_ms": 1700000005800, "duration_ms": 6200},
+                    ],
+                },
+            },
+            "single-file-whole-window": {
+                "summary": "一个长文件覆盖整窗，播放单只有 1 段",
+                "value": {
+                    "bib": "BIB-REV",
+                    "before_ms": 500,
+                    "after_ms": 500,
+                    "recordings": [
+                        {"file_id": "CAM-ONLY", "start_ms": 1700000000000, "duration_ms": 20000}
+                    ],
+                },
+            },
+        }
+    ),
+]
+
+
+def _build_replay_response(
+    payload: schemas.ReplayLocateRequest, as_of_ms: int, session: Session
+) -> schemas.ReplayLocateResponse:
+    # 复用现有完赛判定：终点卡即站序最大的终点站所选中的打卡。
+    judgement = services.judge_bib(session, payload.bib, at_ms=as_of_ms)
+
+    if not judgement.finished or not judgement.used:
+        missing = list(judgement.missing)
+        detail = f"，缺失站点：{', '.join(missing)}" if missing else ""
+        return schemas.ReplayLocateResponse(
+            ok=False,
+            reason=replay.REASON_NOT_FINISHED,
+            message=(
+                f"选手 {payload.bib} 在取数时刻 {as_of_ms} 的现有完赛判定为未完赛"
+                f"{detail}，没有选中的终点卡校正时刻，无法定位冲线画面，不发播放单。"
+            ),
+            bib=payload.bib,
+            as_of_ms=as_of_ms,
+            missing_stations=missing,
+            stored_punches=judgement.stored_count,
+        )
+
+    finish_jp = judgement.used[-1]
+    finish_station = judgement.station_by_id[finish_jp.station_id]
+    files = [
+        replay.Recording(r.file_id, r.start_ms, r.duration_ms)
+        for r in payload.recordings
+    ]
+    plan = replay.plan_window(
+        files,
+        finish_ms=finish_jp.corrected_ms,
+        before_ms=payload.before_ms,
+        after_ms=payload.after_ms,
+    )
+
+    finish_card = schemas.ReplayFinishCard(
+        punch_id=finish_jp.punch_id,
+        station=finish_station.name,
+        seq=finish_station.seq,
+        local_ms=finish_jp.local_ms,
+        offset_ms=finish_jp.offset_ms,
+        corrected_ms=finish_jp.corrected_ms,
+    )
+    window = schemas.ReplayWindow(
+        finish_ms=finish_jp.corrected_ms,
+        before_ms=payload.before_ms,
+        after_ms=payload.after_ms,
+        start_ms=plan.window_start_ms,
+        end_ms=plan.window_end_ms,
+        key_start_ms=plan.key_start_ms,
+        key_end_ms=plan.key_end_ms,
+    )
+    gaps = [schemas.ReplayGap(start_ms=a, end_ms=b) for a, b in plan.gaps]
+
+    if not plan.ok:
+        return schemas.ReplayLocateResponse(
+            ok=False,
+            reason=plan.reason,  # type: ignore[arg-type]
+            message=plan.message,
+            bib=payload.bib,
+            as_of_ms=as_of_ms,
+            finish=finish_card,
+            window=window,
+            key_file_id=None,
+            segment_count=0,
+            playlist=None,
+            gaps=gaps,
+            stored_punches=judgement.stored_count,
+        )
+
+    playlist = [
+        schemas.ReplaySegment(
+            seq=i + 1,
+            file_id=seg.file_id,
+            in_start_ms=seg.in_start_ms,
+            in_end_ms=seg.in_end_ms,
+            master_start_ms=seg.master_start_ms,
+            master_end_ms=seg.master_end_ms,
+        )
+        for i, seg in enumerate(plan.segments)
+    ]
+    return schemas.ReplayLocateResponse(
+        ok=True,
+        reason=None,
+        message=plan.message,
+        bib=payload.bib,
+        as_of_ms=as_of_ms,
+        finish=finish_card,
+        window=window,
+        key_file_id=plan.key_file_id,
+        segment_count=len(playlist),
+        playlist=playlist,
+        gaps=[],
+        stored_punches=judgement.stored_count,
+    )
+
+
+@app.post(
+    "/replay/locate",
+    response_model=schemas.ReplayLocateResponse,
+    tags=["回看定位"],
+    summary="冲线回看定位：返回片段数最少的播放单",
+    description=(
+        "提交选手号、冲线前后回看毫秒数（各 ≥ 500）与各录像文件的编号、主钟起点、"
+        "时长。以现有完赛判定选中的终点卡校正时刻 T 为基准：整窗 "
+        "[T-before, T+after] 必须连续覆盖，且 [T-500, T+500] 必须由同一文件覆盖，"
+        "各段首尾相接、同一时刻只播一次；满足时返回片段数最少的播放单"
+        "（每段含文件编号与片内起止毫秒）。未完赛 / 录像缺口 / 关键画面必须换片时"
+        "返回 `ok=false` 与对应 `reason`，不发播放单。"
+        "定位以请求开始时（或 `?at_ms=` 指定时刻）已入库的打卡与当时生效的时差为准；"
+        "生成期间打卡补传与时差更正照常提交。"
+    ),
+)
+@app.post(
+    "/replay",
+    response_model=schemas.ReplayLocateResponse,
+    tags=["回看定位"],
+    summary="冲线回看定位（/replay/locate 的短路径别名）",
+    include_in_schema=False,
+)
+@app.post(
+    "/api/replay/locate",
+    response_model=schemas.ReplayLocateResponse,
+    tags=["回看定位"],
+    summary="冲线回看定位（兼容别名）",
+    include_in_schema=False,
+)
+@app.post(
+    "/replay/position",
+    response_model=schemas.ReplayLocateResponse,
+    tags=["回看定位"],
+    summary="冲线回看定位（兼容别名）",
+    include_in_schema=False,
+)
+@app.post(
+    "/api/replay",
+    response_model=schemas.ReplayLocateResponse,
+    tags=["回看定位"],
+    summary="冲线回看定位（兼容别名）",
+    include_in_schema=False,
+)
+def locate_replay(
+    payload: ReplayLocateBody,
+    at_ms: int | None = Query(
+        None,
+        description="模拟取数时刻（主钟毫秒）；缺省为请求开始的服务端当前时刻。"
+        "本次定位以该时刻已入库的打卡和当时生效的时差为准。",
+    ),
+    session: Session = Depends(get_session),
+) -> schemas.ReplayLocateResponse:
+    # 快照时刻在任何取数之前确定：一次定位只认开始取数时的打卡与时差版本。
+    as_of_ms = at_ms if at_ms is not None else services.now_ms()
+    require_race(session)
+    return _build_replay_response(payload, as_of_ms, session)
 
 
 @app.get("/health", tags=["运维"])
